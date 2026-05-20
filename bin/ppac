@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""ppac — Power Platform Automation CLI.
+
+A free, self-contained replacement for the FlowStudio MCP server. Talks to
+Microsoft's public Power Automate / Power Apps REST APIs directly, using an
+Azure CLI access token for authentication.
+
+Prerequisite: the Azure CLI ('az'), logged in:  az login
+
+Usage:
+    ppac envs                              # list environments
+    ppac flows [ENV] [--admin]             # list flows (owned, or all w/ --admin)
+    ppac flow ENV FLOW [--admin]           # get a flow's definition
+    ppac tree ENV FLOW [--admin]           # parent -> child-flow call graph
+    ppac runs ENV FLOW [--admin]           # run history
+    ppac run-error ENV FLOW RUN            # failed actions of a run
+    ppac run-actions ENV FLOW RUN [--action NAME]   # action inputs/outputs
+    ppac trigger-url ENV FLOW              # HTTP-trigger callback URL
+    ppac http-schema ENV FLOW             # HTTP-trigger request schema
+    ppac connections [--env ENV]           # list connections
+    ppac connector ENV NAME [--operation OP]        # describe a connector
+    ppac trigger ENV FLOW --confirm        # run a flow now
+    ppac set-state ENV FLOW started|stopped --confirm
+    ppac cancel-run ENV FLOW RUN --confirm
+    ppac resubmit-run ENV FLOW RUN --confirm
+    ppac update ENV FLOW --def FILE.json --confirm
+    ppac add-to-solution ENV FLOW --solution NAME --confirm
+
+ENV  = environment id (see `ppac envs`)
+FLOW = flow id        (see `ppac flows`)
+RUN  = run id         (see `ppac runs`)
+
+Mutating commands print the request they WOULD send and do nothing unless
+--confirm is passed.  Read commands accept --admin for tenant-wide scope
+(requires the Power Platform Admin role).  Output is JSON; --table renders a
+compact view for list commands.
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API_VERSION = "2016-11-01"
+FLOW_HOST = "https://api.flow.microsoft.com"
+PA_HOST = "https://api.powerapps.com"
+RES_FLOW = "https://service.flow.microsoft.com/"
+RES_PA = "https://service.powerapps.com/"
+
+_token_cache = {}
+
+
+# --------------------------------------------------------------------------
+# Foundation: errors, auth, HTTP
+# --------------------------------------------------------------------------
+
+def die(msg, code=1):
+    """Print an error to stderr and exit."""
+    print(f"ppac: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def token(resource):
+    """Return an access token for `resource`, via the Azure CLI.
+
+    `az` keeps its own refresh cache, so a fresh call always yields a valid
+    token; we only cache within this process to avoid repeat subprocess cost.
+    """
+    if resource not in _token_cache:
+        try:
+            out = subprocess.run(
+                ["az", "account", "get-access-token", "--resource", resource, "-o", "json"],
+                capture_output=True, text=True, timeout=60)
+        except FileNotFoundError:
+            die("Azure CLI ('az') not found. Install it, then run 'az login'.")
+        if out.returncode != 0:
+            die("could not acquire a token — run 'az login' first.\n" + out.stderr.strip())
+        _token_cache[resource] = json.loads(out.stdout)["accessToken"]
+    return _token_cache[resource]
+
+
+def api(method, url, resource=RES_FLOW, body=None):
+    """Make an authenticated JSON request. Returns parsed JSON ({} if empty)."""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        url, data=data, method=method,
+        headers={"Authorization": f"Bearer {token(resource)}",
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            text = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")
+        if e.code in (401, 403):
+            die(f"HTTP {e.code} — access denied.\n"
+                f"  --admin scope needs the Power Platform Admin role; "
+                f"a stale login can also cause this (try 'az login').\n  {detail[:400]}")
+        die(f"HTTP {e.code} {method} {url}\n  {detail[:600]}")
+    except urllib.error.URLError as e:
+        die(f"network error reaching {url}: {e}")
+    return json.loads(text) if text.strip() else {}
+
+
+def fetch_link(uri):
+    """Fetch a pre-signed inputs/outputs blob link from a run action."""
+    try:
+        with urllib.request.urlopen(uri, timeout=120) as resp:
+            text = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return {"_error": f"HTTP {e.code} fetching content link"}
+    except urllib.error.URLError as e:
+        return {"_error": f"network error: {e}"}
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+# --------------------------------------------------------------------------
+# URL builders
+# --------------------------------------------------------------------------
+
+def flow_base(env, admin=False):
+    """Base URL for a flow-scoped request, owner or admin scope."""
+    scope = "scopes/admin/environments" if admin else "environments"
+    return f"{FLOW_HOST}/providers/Microsoft.ProcessSimple/{scope}/{env}"
+
+
+def av(url):
+    """Append the api-version query parameter."""
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}api-version={API_VERSION}"
+
+
+# --------------------------------------------------------------------------
+# Output helpers
+# --------------------------------------------------------------------------
+
+def emit(obj, args, table_rows=None, table_headers=None):
+    """Print `obj` as JSON, or as a table when --table is set and rows given."""
+    if getattr(args, "table", False) and table_rows is not None:
+        widths = [len(h) for h in table_headers]
+        for row in table_rows:
+            for i, cell in enumerate(row):
+                widths[i] = max(widths[i], len(str(cell)))
+        line = "  ".join(h.ljust(widths[i]) for i, h in enumerate(table_headers))
+        print(line)
+        print("  ".join("-" * widths[i] for i in range(len(table_headers))))
+        for row in table_rows:
+            print("  ".join(str(c).ljust(widths[i]) for i, c in enumerate(row)))
+    else:
+        print(json.dumps(obj, indent=2, default=str))
+
+
+def trigger_type(flow_props):
+    """Best-effort extraction of a flow's trigger type from list/detail props."""
+    summary = flow_props.get("definitionSummary") or {}
+    trigs = summary.get("triggers") or []
+    if trigs:
+        return trigs[0].get("type", "?")
+    defn = flow_props.get("definition") or {}
+    for t in (defn.get("triggers") or {}).values():
+        return t.get("type", "?")
+    return "?"
+
+
+# --------------------------------------------------------------------------
+# Read commands
+# --------------------------------------------------------------------------
+
+def cmd_envs(args):
+    url = av(f"{FLOW_HOST}/providers/Microsoft.ProcessSimple/environments")
+    data = api("GET", url)
+    envs = data.get("value", [])
+    rows = [(e["name"],
+             e.get("properties", {}).get("displayName", "?"),
+             "default" if e.get("properties", {}).get("isDefault") else "")
+            for e in envs]
+    emit(envs, args, rows, ["ID", "DISPLAY NAME", "FLAG"])
+
+
+def cmd_flows(args):
+    if args.admin:
+        url = av(f"{flow_base(args.env, admin=True)}/v2/flows")
+    else:
+        url = av(f"{flow_base(args.env)}/flows")
+    data = api("GET", url)
+    flows = data.get("value", [])
+    rows = [(f["name"],
+             f.get("properties", {}).get("state", "?"),
+             trigger_type(f.get("properties", {})),
+             f.get("properties", {}).get("displayName", "?"))
+            for f in flows]
+    rows.sort(key=lambda r: r[3].lower())
+    emit(flows, args, rows, ["ID", "STATE", "TRIGGER", "DISPLAY NAME"])
+
+
+def cmd_flow(args):
+    url = av(f"{flow_base(args.env, admin=args.admin)}/flows/{args.flow}")
+    emit(api("GET", url), args)
+
+
+def cmd_runs(args):
+    url = av(f"{flow_base(args.env, admin=args.admin)}/flows/{args.flow}/runs")
+    data = api("GET", url)
+    runs = data.get("value", [])
+    rows = [(r["name"],
+             r.get("properties", {}).get("status", "?"),
+             r.get("properties", {}).get("startTime", ""),
+             r.get("properties", {}).get("endTime", ""))
+            for r in runs]
+    emit(runs, args, rows, ["RUN ID", "STATUS", "START", "END"])
+
+
+def cmd_run_error(args):
+    base = f"{flow_base(args.env, admin=args.admin)}/flows/{args.flow}/runs/{args.run}"
+    run = api("GET", av(base))
+    actions = api("GET", av(f"{base}/actions")).get("value", [])
+    failed = [a for a in actions
+              if a.get("properties", {}).get("status") in ("Failed", "TimedOut")]
+    report = {
+        "run": args.run,
+        "runStatus": run.get("properties", {}).get("status"),
+        "failedActions": [],
+    }
+    for a in failed:
+        p = a["properties"]
+        entry = {"action": a["name"], "status": p.get("status"),
+                 "code": p.get("code"), "error": p.get("error")}
+        link = p.get("outputsLink", {}).get("uri")
+        if link:
+            entry["outputs"] = fetch_link(link)
+        report["failedActions"].append(entry)
+    if not failed:
+        report["note"] = "No failed actions found for this run."
+    emit(report, args)
+
+
+def cmd_run_actions(args):
+    base = f"{flow_base(args.env, admin=args.admin)}/flows/{args.flow}/runs/{args.run}"
+    actions = api("GET", av(f"{base}/actions")).get("value", [])
+    if args.action:
+        actions = [a for a in actions if a["name"] == args.action]
+        if not actions:
+            die(f"action '{args.action}' not found in run {args.run}")
+    result = []
+    for a in actions:
+        p = a["properties"]
+        entry = {"action": a["name"], "status": p.get("status"),
+                 "code": p.get("code")}
+        if args.action:  # full I/O only when drilling into one action
+            for kind in ("inputsLink", "outputsLink"):
+                link = p.get(kind, {}).get("uri")
+                if link:
+                    entry[kind.replace("Link", "")] = fetch_link(link)
+        result.append(entry)
+    emit(result, args,
+         [(e["action"], e["status"], e.get("code", "")) for e in result],
+         ["ACTION", "STATUS", "CODE"])
+
+
+def cmd_trigger_url(args):
+    flow = api("GET", av(f"{flow_base(args.env, admin=args.admin)}/flows/{args.flow}"))
+    triggers = (flow.get("properties", {}).get("definition", {}).get("triggers") or {})
+    if not triggers:
+        die("flow definition exposes no triggers")
+    name = next(iter(triggers))
+    url = av(f"{flow_base(args.env)}/flows/{args.flow}/triggers/{name}/listCallbackUrl")
+    resp = api("POST", url)
+    emit({"trigger": name, "callbackUrl": resp.get("value") or resp}, args)
+
+
+def cmd_http_schema(args):
+    flow = api("GET", av(f"{flow_base(args.env, admin=args.admin)}/flows/{args.flow}"))
+    triggers = (flow.get("properties", {}).get("definition", {}).get("triggers") or {})
+    out = {}
+    for name, t in triggers.items():
+        schema = (t.get("inputs", {}) or {}).get("schema")
+        if schema is not None:
+            out[name] = schema
+    if not out:
+        die("no HTTP-request trigger schema found on this flow")
+    emit(out, args)
+
+
+def cmd_connections(args):
+    url = f"{PA_HOST}/providers/Microsoft.PowerApps/connections?api-version={API_VERSION}"
+    if args.env:
+        url += "&$filter=" + urllib.parse.quote(f"environment eq '{args.env}'")
+    data = api("GET", url, resource=RES_PA)
+    conns = data.get("value", [])
+    rows = [(c["name"],
+             c.get("properties", {}).get("apiId", "").split("/")[-1],
+             c.get("properties", {}).get("statuses", [{}])[0].get("status", "?"),
+             c.get("properties", {}).get("displayName", ""))
+            for c in conns]
+    emit(conns, args, rows, ["CONNECTION ID", "CONNECTOR", "STATUS", "DISPLAY NAME"])
+
+
+def cmd_connector(args):
+    flt = urllib.parse.quote(f"environment eq '{args.env}'")
+    url = (f"{PA_HOST}/providers/Microsoft.PowerApps/apis/{args.name}"
+           f"?api-version={API_VERSION}&$filter={flt}")
+    data = api("GET", url, resource=RES_PA)
+    swagger = data.get("properties", {}).get("swagger")
+    if args.operation and swagger:
+        for path, methods in (swagger.get("paths") or {}).items():
+            for verb, op in methods.items():
+                if op.get("operationId") == args.operation:
+                    emit({"path": path, "method": verb, "operation": op}, args)
+                    return
+        die(f"operation '{args.operation}' not found in connector {args.name}")
+    if swagger and not args.operation:
+        # Summarize instead of dumping a multi-hundred-KB spec.
+        ops = [op.get("operationId")
+               for methods in (swagger.get("paths") or {}).values()
+               for op in methods.values() if op.get("operationId")]
+        emit({"connector": args.name,
+              "displayName": data.get("properties", {}).get("displayName"),
+              "operationCount": len(ops),
+              "operations": sorted(ops),
+              "hint": "use --operation OP to see one operation's full spec"}, args)
+        return
+    emit(data, args)
+
+
+def cmd_tree(args):
+    """Walk a flow's child-flow ('Workflow') calls into a parent->child graph."""
+    seen = set()
+
+    def walk(flow_id, depth):
+        if flow_id in seen or depth > 5:
+            return {"flow": flow_id, "note": "(already shown or max depth)"}
+        seen.add(flow_id)
+        flow = api("GET", av(f"{flow_base(args.env, admin=args.admin)}/flows/{flow_id}"))
+        props = flow.get("properties", {})
+        defn = props.get("definition", {})
+        node = {"flow": flow_id,
+                "displayName": props.get("displayName", "?"),
+                "state": props.get("state", "?"),
+                "trigger": trigger_type(props),
+                "children": []}
+        for aname, action in (defn.get("actions") or {}).items():
+            if action.get("type") == "Workflow":
+                ref = (action.get("inputs", {}).get("host", {}) or {})
+                child = ref.get("workflowReferenceName") or ref.get("workflow", {}).get("id", "").split("/")[-1]
+                if child:
+                    node["children"].append(
+                        {"viaAction": aname, **walk(child, depth + 1)})
+        return node
+
+    emit(walk(args.flow, 0), args)
+
+
+# --------------------------------------------------------------------------
+# Write commands — gated behind --confirm
+# --------------------------------------------------------------------------
+
+def guard(args, method, url, body=None):
+    """Dry-run unless --confirm. Returns True if the caller should proceed."""
+    if not getattr(args, "confirm", False):
+        print("DRY RUN — no request sent. Re-run with --confirm to execute.\n")
+        print(f"  {method} {url}")
+        if body is not None:
+            print("  body: " + json.dumps(body)[:500])
+        return False
+    return True
+
+
+def cmd_trigger(args):
+    flow = api("GET", av(f"{flow_base(args.env)}/flows/{args.flow}"))
+    triggers = (flow.get("properties", {}).get("definition", {}).get("triggers") or {})
+    if not triggers:
+        die("flow has no triggers to run")
+    name = next(iter(triggers))
+    url = av(f"{flow_base(args.env)}/flows/{args.flow}/triggers/{name}/run")
+    if guard(args, "POST", url):
+        emit(api("POST", url) or {"status": "triggered", "trigger": name}, args)
+
+
+def cmd_set_state(args):
+    if args.state not in ("started", "stopped"):
+        die("state must be 'started' or 'stopped'")
+    verb = "start" if args.state == "started" else "stop"
+    url = av(f"{flow_base(args.env)}/flows/{args.flow}/{verb}")
+    if guard(args, "POST", url):
+        emit(api("POST", url) or {"status": args.state}, args)
+
+
+def cmd_cancel_run(args):
+    url = av(f"{flow_base(args.env)}/flows/{args.flow}/runs/{args.run}/cancel")
+    if guard(args, "POST", url):
+        emit(api("POST", url) or {"status": "cancelled", "run": args.run}, args)
+
+
+def cmd_resubmit_run(args):
+    flow = api("GET", av(f"{flow_base(args.env)}/flows/{args.flow}"))
+    triggers = (flow.get("properties", {}).get("definition", {}).get("triggers") or {})
+    name = next(iter(triggers)) if triggers else "manual"
+    url = av(f"{flow_base(args.env)}/flows/{args.flow}/triggers/{name}"
+             f"/histories/{args.run}/resubmit")
+    if guard(args, "POST", url):
+        emit(api("POST", url) or {"status": "resubmitted", "run": args.run}, args)
+
+
+def cmd_update(args):
+    try:
+        with open(args.deffile) as f:
+            definition = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        die(f"could not read --def file: {e}")
+    url = av(f"{flow_base(args.env)}/flows/{args.flow}")
+    body = {"properties": {"definition": definition}}
+    if guard(args, "PATCH", url, body):
+        emit(api("PATCH", url, body=body), args)
+
+
+def cmd_add_to_solution(args):
+    url = av(f"{flow_base(args.env)}/flows/{args.flow}/addToSolution")
+    body = {"solutionName": args.solution}
+    if guard(args, "POST", url, body):
+        emit(api("POST", url, body=body) or {"status": "added",
+             "solution": args.solution}, args)
+
+
+# --------------------------------------------------------------------------
+# Argument parsing
+# --------------------------------------------------------------------------
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="ppac", description="Power Platform Automation CLI",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="command", required=True)
+
+    # shared option groups
+    adm = argparse.ArgumentParser(add_help=False)
+    adm.add_argument("--admin", action="store_true",
+                     help="tenant-wide scope (needs Power Platform Admin role)")
+    tbl = argparse.ArgumentParser(add_help=False)
+    tbl.add_argument("--table", action="store_true", help="compact table output")
+    cfm = argparse.ArgumentParser(add_help=False)
+    cfm.add_argument("--confirm", action="store_true",
+                     help="actually execute (omit for a dry run)")
+
+    def add(name, func, parents=(), help=""):
+        sp = sub.add_parser(name, parents=list(parents), help=help)
+        sp.set_defaults(func=func)
+        return sp
+
+    add("envs", cmd_envs, [tbl], "list environments")
+
+    sp = add("flows", cmd_flows, [adm, tbl], "list flows")
+    sp.add_argument("env", help="environment id")
+
+    sp = add("flow", cmd_flow, [adm, tbl], "get a flow's definition")
+    sp.add_argument("env"); sp.add_argument("flow")
+
+    sp = add("tree", cmd_tree, [adm, tbl], "parent->child call graph")
+    sp.add_argument("env"); sp.add_argument("flow")
+
+    sp = add("runs", cmd_runs, [adm, tbl], "run history")
+    sp.add_argument("env"); sp.add_argument("flow")
+
+    sp = add("run-error", cmd_run_error, [adm, tbl], "failed actions of a run")
+    sp.add_argument("env"); sp.add_argument("flow"); sp.add_argument("run")
+
+    sp = add("run-actions", cmd_run_actions, [adm, tbl], "action inputs/outputs")
+    sp.add_argument("env"); sp.add_argument("flow"); sp.add_argument("run")
+    sp.add_argument("--action", help="drill into one action's full I/O")
+
+    sp = add("trigger-url", cmd_trigger_url, [adm, tbl], "HTTP-trigger callback URL")
+    sp.add_argument("env"); sp.add_argument("flow")
+
+    sp = add("http-schema", cmd_http_schema, [adm, tbl], "HTTP-trigger request schema")
+    sp.add_argument("env"); sp.add_argument("flow")
+
+    sp = add("connections", cmd_connections, [tbl], "list connections")
+    sp.add_argument("--env", help="filter to one environment id")
+
+    sp = add("connector", cmd_connector, [tbl], "describe a connector")
+    sp.add_argument("env"); sp.add_argument("name")
+    sp.add_argument("--operation", help="show one operation's full spec")
+
+    sp = add("trigger", cmd_trigger, [cfm, tbl], "run a flow now")
+    sp.add_argument("env"); sp.add_argument("flow")
+
+    sp = add("set-state", cmd_set_state, [cfm, tbl], "start/stop a flow")
+    sp.add_argument("env"); sp.add_argument("flow")
+    sp.add_argument("state", choices=["started", "stopped"])
+
+    sp = add("cancel-run", cmd_cancel_run, [cfm, tbl], "cancel a running run")
+    sp.add_argument("env"); sp.add_argument("flow"); sp.add_argument("run")
+
+    sp = add("resubmit-run", cmd_resubmit_run, [cfm, tbl], "resubmit a run")
+    sp.add_argument("env"); sp.add_argument("flow"); sp.add_argument("run")
+
+    sp = add("update", cmd_update, [cfm, tbl], "patch a flow definition")
+    sp.add_argument("env"); sp.add_argument("flow")
+    sp.add_argument("--def", dest="deffile", required=True,
+                    help="JSON file with the new flow definition")
+
+    sp = add("add-to-solution", cmd_add_to_solution, [cfm, tbl],
+             "add a flow to a solution")
+    sp.add_argument("env"); sp.add_argument("flow")
+    sp.add_argument("--solution", required=True, help="solution unique name")
+
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
